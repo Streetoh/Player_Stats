@@ -995,6 +995,24 @@
     }
   };
 
+  function parseValidTimeMs(val) {
+    if (!val) return 0;
+    if (typeof val === 'number') return val > 0 ? val : 0;
+    if (typeof val.toMillis === 'function') return val.toMillis();
+    if (val.seconds) return val.seconds * 1000 + (val.nanoseconds ? Math.floor(val.nanoseconds / 1000000) : 0);
+    const n = Number(val);
+    return (!isNaN(n) && n > 0) ? n : 0;
+  }
+
+  function extractConvDateIso(convId, convObj) {
+    if (convObj && convObj.date) return String(convObj.date).slice(0, 10);
+    if (typeof convId === 'string') {
+      const m = convId.match(/(\d{4}-\d{2}-\d{2})/);
+      if (m) return m[1];
+    }
+    return '';
+  }
+
   // Purga inmediata de notificaciones antiguas (más de 36 horas, de convocatorias pasadas o ya descartadas)
   function purgeOldNotifications() {
     try {
@@ -1004,7 +1022,10 @@
       if (!Array.isArray(list)) return;
 
       const now = Date.now();
-      const todayIso = (typeof getTodayIso === 'function') ? getTodayIso() : new Date().toISOString().slice(0, 10);
+      const dNow = new Date(now);
+      const todayIso = (typeof getTodayIso === 'function')
+        ? getTodayIso()
+        : `${dNow.getFullYear()}-${String(dNow.getMonth() + 1).padStart(2, '0')}-${String(dNow.getDate()).padStart(2, '0')}`;
       const maxAgeMs = 36 * 3600 * 1000; // 36 horas
       const dismissed = DismissedNotifs.getAll();
 
@@ -1019,15 +1040,17 @@
         }
         // Notificaciones de asistencia o intento fuera de plazo: descartar si el evento ya pasó (< hoy) o si tienen >36h
         if (n.type === 'attendance' || n.type === 'late_vote') {
+          let conv = null;
           if (n.targetId && window.Store && typeof Store.convocation === 'function') {
-            const conv = Store.convocation(n.targetId);
-            if (conv && conv.date && conv.date < todayIso) return false;
+            conv = Store.convocation(n.targetId);
           }
-          const tMs = parseTimeMs(n.time);
-          if (tMs && (now - tMs > maxAgeMs)) return false;
+          const cDate = extractConvDateIso(n.targetId, conv);
+          if (cDate && cDate < todayIso) return false;
+          const tMs = parseValidTimeMs(n.time);
+          if (!tMs || (now - tMs > maxAgeMs)) return false;
         }
         // Cualquier otra notificación con más de 48 horas se elimina
-        const tMs = parseTimeMs(n.time);
+        const tMs = parseValidTimeMs(n.time);
         if (tMs && (now - tMs > 48 * 3600 * 1000)) return false;
         return true;
       });
@@ -1067,17 +1090,24 @@
 
       let list = this.getAll();
 
-      // Buscamos si ya existe por ID exacto. NO emparejar por (targetId && type) para no colisionar respuestas de distintos jugadores
+      // Buscamos si ya existe por ID exacto. Preservar estado leído si no es un evento más reciente ni cambió el contenido
       const existingIdx = list.findIndex(n => n.id === notifId);
       if (existingIdx >= 0) {
         const prev = list[existingIdx];
+        const prevTime = parseValidTimeMs(prev.time);
+        const incomingTime = parseValidTimeMs(notif.time);
+        const isNewerEvent = incomingTime > 0 && prevTime > 0 && incomingTime > prevTime;
+        const hasContentChanged = prev.body !== (notif.body || '') || prev.title !== (notif.title || '');
+        const shouldUnread = (typeof notif.read === 'boolean')
+          ? !notif.read
+          : (isNewerEvent || hasContentChanged ? true : !prev.read);
         list.splice(existingIdx, 1);
         list.unshift({
           ...prev,
           ...notif,
           id: notifId,
-          time: notifTime,
-          read: false
+          time: incomingTime || prevTime || notifTime,
+          read: !shouldUnread
         });
       } else {
         list.unshift({
@@ -1086,7 +1116,7 @@
           title: notif.title || '',
           body: notif.body || '',
           time: notifTime,
-          read: false,
+          read: Boolean(notif.read),
           targetId: notif.targetId || null
         });
       }
@@ -1260,11 +1290,13 @@
         }
       });
 
-      // Sincronizar también intentos de voto fuera de plazo en notificaciones
+      // Sincronizar también intentos de voto fuera de plazo recientes (últimas 24h) en notificaciones
       const lateAttempts = conv.lateAttempts || {};
       Object.keys(lateAttempts).forEach(pid => {
         const late = lateAttempts[pid];
         if (!late) return;
+        const lTime = parseValidTimeMs(late.timestamp);
+        if (!lTime || (now - lTime > recentCutoff)) return;
         const notifId = `late_vote_${conv.id}_${pid}`;
         if (DismissedNotifs.has(notifId)) return;
         if (conv.sessionId && DismissedNotifs.has(`late_vote_${conv.sessionId}_${pid}`)) return;
@@ -1274,7 +1306,7 @@
         const pName = late.playerName || (p ? Store.playerName(p) : 'Jugador');
         const isYes = (late.attemptedStatus === 'called' || late.attemptedStatus === 'attending' || late.attemptedStatus === 'yes');
         const statusLabel = isYes ? t('attemptedYes', 'Intentó Asistir') : t('attemptedNo', 'Intentó Baja');
-        const timeFormatted = late.timestamp && window.formatAttendanceDateTime ? window.formatAttendanceDateTime(late.timestamp) : '';
+        const timeFormatted = window.formatAttendanceDateTime ? window.formatAttendanceDateTime(lTime) : '';
         const title = `⚠️ ${t('lateVoteNotifTitle', 'Intento fuera de plazo')}`;
         const body = `${pName} • ${statusLabel}${convTitle ? ' (' + convTitle + ')' : ''}${timeFormatted ? ' • 🕒 ' + timeFormatted : ''}`;
         if (!existingMap.has(notifId)) {
@@ -1284,7 +1316,7 @@
             title: title,
             body: body,
             targetId: conv.id,
-            time: late.timestamp || now
+            time: lTime
           });
         }
       });
@@ -2129,30 +2161,65 @@
   });
 
   const _attendanceToastDedup = new Map();
+  let knownLateVoteSigs = getPersistentNotifiedSet('ps_notified_late_vote_sigs');
+  let knownAttendanceToastSigs = getPersistentNotifiedSet('ps_notified_att_sigs');
 
-  window.onLateVoteAttempt = function(attempt) {
+  window.onLateVoteAttempt = function (attempt, isInitialSync = false) {
     if (!attempt || !attempt.convId || !attempt.playerId) return;
+
+    const now = Date.now();
+    const dNow = new Date(now);
+    const todayIso = (typeof getTodayIso === 'function')
+      ? getTodayIso()
+      : `${dNow.getFullYear()}-${String(dNow.getMonth() + 1).padStart(2, '0')}-${String(dNow.getDate()).padStart(2, '0')}`;
+
+    const rawTs = parseValidTimeMs(attempt.timestamp || attempt.time || attempt.serverTime);
+    const sig = `${attempt.convId}_${attempt.playerId}_${attempt.attemptedStatus || ''}_${rawTs || '0'}`;
+    const baseKey = `${attempt.convId}_${attempt.playerId}`;
     const notifId = `late_vote_${attempt.convId}_${attempt.playerId}`;
-    if (DismissedNotifs.has(notifId)) return;
-    if (DismissedNotifs.has(`${attempt.convId}_${attempt.playerId}`)) return;
-    if (window.Store && Store.convocation) {
-      const convObj = Store.convocation(attempt.convId);
+
+    // En la carga inicial al abrir la app, marcar como conocido y NUNCA mostrar toasts ni alertas del sistema
+    if (isInitialSync) {
+      knownLateVoteSigs.add(sig);
+      savePersistentNotifiedSet('ps_notified_late_vote_sigs', knownLateVoteSigs);
+    }
+
+    if (DismissedNotifs.has(notifId) || DismissedNotifs.has(baseKey)) {
+      scheduleAttendanceUIRefresh();
+      return;
+    }
+
+    let convObj = null;
+    if (window.Store) {
+      convObj = Store.convocation ? Store.convocation(attempt.convId) : null;
+      if (!convObj && Store.state && Array.isArray(Store.state.convocations)) {
+        convObj = Store.state.convocations.find(c => c && (c.id === attempt.convId || c.sessionId === attempt.convId || (c.scheduleId && c.scheduleId === attempt.convId))) || null;
+      }
       if (convObj) {
         if (DismissedNotifs.has(`late_vote_${convObj.id}_${attempt.playerId}`)) return;
         if (convObj.sessionId && DismissedNotifs.has(`late_vote_${convObj.sessionId}_${attempt.playerId}`)) return;
         if (convObj.scheduleId && DismissedNotifs.has(`late_vote_${convObj.scheduleId}_${attempt.playerId}`)) return;
       }
     }
+
+    // No generar notificaciones ni avisos para convocatorias pasadas (< hoy) ni intentos antiguos (> 24h)
+    const convDateIso = extractConvDateIso(attempt.convId, convObj);
+    if ((convDateIso && convDateIso < todayIso) || !rawTs || (now - rawTs > 24 * 3600 * 1000)) {
+      knownLateVoteSigs.add(sig);
+      savePersistentNotifiedSet('ps_notified_late_vote_sigs', knownLateVoteSigs);
+      scheduleAttendanceUIRefresh();
+      return;
+    }
+
     const p = (window.Store && window.Store.player) ? window.Store.player(attempt.playerId) : null;
     const pName = attempt.playerName || (p ? (window.Store.playerName ? window.Store.playerName(p) : (p.name || 'Jugador')) : 'Jugador');
     const isYes = (attempt.attemptedStatus === 'called' || attempt.attemptedStatus === 'attending' || attempt.attemptedStatus === 'yes');
     const statusLabel = isYes ? t('attemptedYes', 'Intentó Asistir') : t('attemptedNo', 'Intentó Baja');
-    const timeFormatted = window.formatAttendanceDateTime ? window.formatAttendanceDateTime(attempt.timestamp || Date.now()) : '';
+    const timeFormatted = window.formatAttendanceDateTime ? window.formatAttendanceDateTime(rawTs) : '';
 
     let convTitle = attempt.convTitle || '';
-    if (!convTitle && window.Store && window.Store.convocation) {
-      const conv = window.Store.convocation(attempt.convId);
-      if (conv) convTitle = conv.title || (conv.type === 'match' ? ('vs ' + (conv.rival || 'Rival')) : 'Entrenamiento');
+    if (!convTitle && convObj) {
+      convTitle = convObj.title || (convObj.type === 'match' ? ('vs ' + (convObj.rival || 'Rival')) : 'Entrenamiento');
     }
 
     const title = `⚠️ ${t('lateVoteNotifTitle', 'Intento fuera de plazo')}`;
@@ -2164,19 +2231,30 @@
       title: title,
       body: body,
       targetId: attempt.convId,
-      time: attempt.timestamp || Date.now()
+      time: rawTs
     });
 
     updateRequestsBadge();
-    toast(`${title}: ${pName} (${statusLabel})`, 'warning', () => {
-      const conv = window.Store && window.Store.convocation ? window.Store.convocation(attempt.convId) : null;
-      if (conv) showConvocationDetailsModal(conv);
-    });
 
-    if (window.AndroidBridge && window.AndroidBridge.showSystemNotification) {
-      try { window.AndroidBridge.showSystemNotification('Player Stats', `${pName}: ${statusLabel} fuera de plazo`, notifId); } catch (e) {}
-    } else if ('Notification' in window && Notification.permission === 'granted') {
-      try { new Notification('Player Stats', { body: `${pName}: ${statusLabel} fuera de plazo`, icon: 'icons/icon-192.png', tag: notifId }); } catch (e) {}
+    // Solo mostrar toast emergente y notificación Android si acaba de ocurrir en vivo (< 2 min) y no se notificó antes
+    const isLiveRecent = !isInitialSync && rawTs > 0 && (now - rawTs < 120000);
+    if (isLiveRecent && !knownLateVoteSigs.has(sig)) {
+      knownLateVoteSigs.add(sig);
+      savePersistentNotifiedSet('ps_notified_late_vote_sigs', knownLateVoteSigs);
+
+      toast(`${title}: ${pName} (${statusLabel})`, 'warning', () => {
+        const conv = convObj || (window.Store && window.Store.convocation ? window.Store.convocation(attempt.convId) : null);
+        if (conv) showConvocationDetailsModal(conv);
+      });
+
+      if (window.AndroidBridge && window.AndroidBridge.showSystemNotification) {
+        try { window.AndroidBridge.showSystemNotification('Player Stats', `${pName}: ${statusLabel} fuera de plazo`, notifId); } catch (e) {}
+      } else if ('Notification' in window && Notification.permission === 'granted') {
+        try { new Notification('Player Stats', { body: `${pName}: ${statusLabel} fuera de plazo`, icon: 'icons/icon-192.png', tag: notifId }); } catch (e) {}
+      }
+    } else if (!knownLateVoteSigs.has(sig)) {
+      knownLateVoteSigs.add(sig);
+      savePersistentNotifiedSet('ps_notified_late_vote_sigs', knownLateVoteSigs);
     }
 
     scheduleAttendanceUIRefresh();
@@ -2218,20 +2296,44 @@
       return;
     }
 
+    const now = Date.now();
+    const dNow = new Date(now);
+    const todayIso = (typeof getTodayIso === 'function')
+      ? getTodayIso()
+      : `${dNow.getFullYear()}-${String(dNow.getMonth() + 1).padStart(2, '0')}-${String(dNow.getDate()).padStart(2, '0')}`;
+
     const isAttending = (resp.status === 'called' || resp.status === 'attending' || resp.status === 'yes');
     const p = (window.Store && window.Store.player) ? window.Store.player(resp.playerId) : null;
     const pName = resp.playerName || (p ? (window.Store.playerName ? window.Store.playerName(p) : (p.name || 'Jugador')) : 'Jugador');
 
-    // Buscar título descriptivo de la convocatoria si está disponible
+    // Buscar título descriptivo y fecha de la convocatoria si está disponible
+    let convObj = null;
     let convTitle = '';
     try {
-      const conv = (window.Store && window.Store.convocation) ? window.Store.convocation(resp.convId) : null;
-      if (conv) {
-        convTitle = conv.title || (conv.type === 'match' ? ('vs ' + (conv.rival || 'Rival')) : 'Entrenamiento');
+      convObj = (window.Store && window.Store.convocation) ? window.Store.convocation(resp.convId) : null;
+      if (!convObj && window.Store && Store.state && Array.isArray(Store.state.convocations)) {
+        convObj = Store.state.convocations.find(c => c && (c.id === resp.convId || c.sessionId === resp.convId || (c.scheduleId && c.scheduleId === resp.convId))) || null;
+      }
+      if (convObj) {
+        convTitle = convObj.title || (convObj.type === 'match' ? ('vs ' + (convObj.rival || 'Rival')) : 'Entrenamiento');
       }
     } catch (e) {}
 
-    const rTimestamp = Number(resp.timestamp || resp.time || Date.now());
+    const rTimestamp = parseValidTimeMs(resp.timestamp || resp.time);
+    const attSig = `${resp.convId}_${resp.playerId}_${resp.status || ''}_${rTimestamp || '0'}`;
+    if (isInitialSync) {
+      knownAttendanceToastSigs.add(attSig);
+      savePersistentNotifiedSet('ps_notified_att_sigs', knownAttendanceToastSigs);
+    }
+
+    const convDateIso = extractConvDateIso(resp.convId, convObj);
+    if ((convDateIso && convDateIso < todayIso) || !rTimestamp || (now - rTimestamp > 24 * 3600 * 1000)) {
+      knownAttendanceToastSigs.add(attSig);
+      savePersistentNotifiedSet('ps_notified_att_sigs', knownAttendanceToastSigs);
+      scheduleAttendanceUIRefresh();
+      return;
+    }
+
     const timeFormatted = window.formatAttendanceDateTime ? window.formatAttendanceDateTime(rTimestamp) : '';
     const notifTitle = isAttending ? `🟢 Asistencia confirmada` : `❌ Baja comunicada`;
     const notifBody = convTitle
@@ -2239,11 +2341,15 @@
       : `${pName} (${isAttending ? 'Asistirá' : 'No asistirá'}${timeFormatted ? ' • ' + timeFormatted : ''}${resp.notes ? ' - ' + resp.notes : ''})`;
 
     if (DismissedNotifs.has(notifId)) {
-      if (isInitialSync) return;
+      if (isInitialSync) {
+        scheduleAttendanceUIRefresh();
+        return;
+      }
       // Si el usuario ya descartó esta notificación, no la resucitamos a menos que sea un voto NUEVO
       const existingList = NotifManager.getAll();
       const existing = existingList.find(n => n.id === notifId);
-      if (existing && existing.time && rTimestamp <= existing.time) {
+      if (existing && existing.time && rTimestamp <= parseValidTimeMs(existing.time)) {
+        scheduleAttendanceUIRefresh();
         return;
       }
       DismissedNotifs.remove(notifId);
@@ -2260,11 +2366,13 @@
 
     updateRequestsBadge();
 
-    // Solo emitir avisos emergentes (toast / vibración / notificación nativa) si es un cambio en vivo reciente
-    const isRecent = !isInitialSync && (Date.now() - rTimestamp < 120000);
-    if (isRecent) {
+    // Solo emitir avisos emergentes (toast / vibración / notificación nativa) si es un cambio en vivo reciente y no mostrado antes
+    const isRecent = !isInitialSync && rTimestamp > 0 && (now - rTimestamp < 120000);
+    if (isRecent && !knownAttendanceToastSigs.has(attSig)) {
+      knownAttendanceToastSigs.add(attSig);
+      savePersistentNotifiedSet('ps_notified_att_sigs', knownAttendanceToastSigs);
+
       const dedupKey = `${resp.convId || ''}_${resp.playerId || ''}_${resp.status || ''}`;
-      const now = Date.now();
       if (!_attendanceToastDedup.has(dedupKey) || (now - _attendanceToastDedup.get(dedupKey) >= 8000)) {
         _attendanceToastDedup.set(dedupKey, now);
 
@@ -2296,6 +2404,9 @@
           } catch (e) {}
         }
       }
+    } else if (!knownAttendanceToastSigs.has(attSig)) {
+      knownAttendanceToastSigs.add(attSig);
+      savePersistentNotifiedSet('ps_notified_att_sigs', knownAttendanceToastSigs);
     }
 
     scheduleAttendanceUIRefresh();
@@ -2339,10 +2450,7 @@
       }
       if (window.Cloud.listenToLateVoteAttempts) {
         window.Cloud.listenToLateVoteAttempts((attempt, isInitialSync) => {
-          Store.handleIncomingLateVoteAttempt(attempt);
-          if (!isInitialSync && window.onLateVoteAttempt) {
-            window.onLateVoteAttempt(attempt);
-          }
+          Store.handleIncomingLateVoteAttempt(attempt, isInitialSync);
         });
       }
       if (window.ChatUI && window.ChatUI.initGlobalUnreadListener) {

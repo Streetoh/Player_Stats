@@ -442,7 +442,7 @@
       }
     },
 
-    handleIncomingLateVoteAttempt(attempt) {
+    handleIncomingLateVoteAttempt(attempt, isInitialSync = false) {
       if (!attempt || !attempt.convId || !attempt.playerId) return;
       const notifId = `late_vote_${attempt.convId}_${attempt.playerId}`;
       const dismissed = Array.isArray(this.state && this.state.dismissedNotifs) ? this.state.dismissedNotifs : [];
@@ -473,8 +473,21 @@
         return;
       }
 
+      const rawTs = (attempt.timestamp && typeof attempt.timestamp.toMillis === 'function')
+        ? attempt.timestamp.toMillis()
+        : Number(attempt.timestamp || attempt.time || 0);
+      if (rawTs > 0 && (Date.now() - rawTs > 7 * 24 * 3600 * 1000)) {
+        if (this.state && this.state.lateVoteAttempts && this.state.lateVoteAttempts[`${attempt.convId}_${attempt.playerId}`]) {
+          delete this.state.lateVoteAttempts[`${attempt.convId}_${attempt.playerId}`];
+          this.save();
+        }
+        return;
+      }
+
       this.state.lateVoteAttempts = this.state.lateVoteAttempts || {};
       const key = `${attempt.convId}_${attempt.playerId}`;
+      const prev = this.state.lateVoteAttempts[key];
+      const isUnchanged = Boolean(prev && prev.timestamp === attempt.timestamp && prev.attemptedStatus === attempt.attemptedStatus);
       this.state.lateVoteAttempts[key] = attempt;
 
       let conv = this.convocation(attempt.convId);
@@ -485,14 +498,16 @@
         conv.lateAttempts = conv.lateAttempts || {};
         conv.lateAttempts[attempt.playerId] = {
           attemptedStatus: attempt.attemptedStatus,
-          timestamp: attempt.timestamp || Date.now(),
+          timestamp: rawTs || 0,
           playerName: attempt.playerName || ''
         };
       }
-      this.save();
+      if (!isInitialSync || !isUnchanged) {
+        this.save();
+      }
 
       if (typeof window.onLateVoteAttempt === 'function') {
-        window.onLateVoteAttempt(attempt);
+        window.onLateVoteAttempt(attempt, isInitialSync);
       }
     },
 
